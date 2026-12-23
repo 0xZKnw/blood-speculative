@@ -1,0 +1,558 @@
+// Generic speculative-decoding building blocks for Blood:
+//   * bounded prefix/suffix prompt lookup drafting,
+//   * greedy draft verification with an explicit token/cache rollback contract,
+//   * stochastic speculative accept/reject with caller-supplied uniform draws.
+//
+// Nothing here knows about a particular model, tokenizer, or cache layout.
+// See README.md for the full contract and examples.
+namespace speculative
+
+/// A recoverable failure. `message` is a short, stable explanation.
+pub struct Error {
+    pub message: str
+}
+
+priv const MAX_TOKEN_COUNT: u64 = 4_294_967_296
+priv const MAX_U64: u64 = 0xffff_ffff_ffff_ffff
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded prompt lookup drafting
+// ---------------------------------------------------------------------------
+
+/// Bounds for [[prompt_lookup]].
+///
+/// The lookup considers suffix lengths from `min_match` through `min(max_match, n / 2)`.
+/// For a suffix of length L starting at `suffix_start = n - L`, candidate occurrences
+/// start in `[max(0, suffix_start - max_lookback), suffix_start - L]`; this keeps both
+/// the matched suffix and the searched prefix explicitly bounded.
+@derive(Copy)
+pub struct LookupOptions {
+    /// Maximum number of draft tokens returned. 0 disables drafting.
+    pub max_draft: u64 = 8
+    /// Maximum suffix length tried (the suffix bound). Must be at least 1.
+    pub max_match: u64 = 8
+    /// Minimum suffix length tried. Must be at least 1 and at most `max_match`.
+    pub min_match: u64 = 1
+    /// Maximum lookback distance from the current suffix start to a candidate occurrence
+    /// start (the prefix bound). Must be at least 1.
+    pub max_lookback: u64 = 1024
+}
+
+/// Default lookup bounds: max_draft 8, max_match 8, min_match 1, max_lookback 1024.
+pub fn LookupOptions.default() -> LookupOptions {
+    LookupOptions {}
+}
+
+priv fn validate_lookup(options: LookupOptions) fails { Error } {
+    if options.max_match == 0 {
+        fail Error { message: "max_match must be at least 1" }
+    }
+    if options.min_match == 0 {
+        fail Error { message: "min_match must be at least 1" }
+    }
+    if options.min_match > options.max_match {
+        fail Error { message: "min_match must not exceed max_match" }
+    }
+    if options.max_lookback == 0 {
+        fail Error { message: "max_lookback must be at least 1" }
+    }
+}
+
+priv fn region_equal(ids: [u32], a: u64, b: u64, len: u64) -> bool {
+    for k in 0..len {
+        if ids[a + k] != ids[b + k] {
+            return false
+        }
+    }
+    true
+}
+
+/// Draft tokens for the current suffix of `ids` using a bounded prompt lookup.
+///
+/// Matching is tried for the longest suffix first (from `min(max_match, ids.len() / 2)`
+/// down to `min_match`). For a given length, the most recent occurrence entirely before
+/// the current suffix wins. The longest suffix with any occurrence is used, and at most
+/// `max_draft` tokens immediately following that occurrence are copied from `ids`.
+/// Draft tokens are therefore always an existing contiguous slice of `ids` and never
+/// extend past `ids.len()`. The current suffix itself may be part of that slice when an
+/// earlier occurrence is followed by repeated context.
+///
+/// Returns an empty `Vec` when `max_draft == 0`, the input is too short, no bounded
+/// occurrence exists, or the available continuation is empty. Allocation is at most one
+/// `Vec` of at most `max_draft` tokens.
+pub fn prompt_lookup(ids: [u32], options: LookupOptions) -> Vec<u32> fails { Error } {
+    validate_lookup(options)?
+
+    let n = ids.len()
+    if options.max_draft == 0 || n < 2 {
+        return Vec.new<u32>()
+    }
+
+    // The occurrence must fit entirely in the prefix before the current suffix.
+    let max_suffix = min_u64(options.max_match, n / 2)
+    if max_suffix < options.min_match {
+        return Vec.new<u32>()
+    }
+
+    let matched_len = max_suffix
+    while matched_len >= options.min_match {
+        let suffix_start = n - matched_len
+        let last_start = suffix_start - matched_len
+        let lower = if suffix_start > options.max_lookback {
+            suffix_start - options.max_lookback
+        } else {
+            0
+        }
+
+        if lower <= last_start {
+            let best: u64 = 0
+            let found = false
+            for j in lower..=last_start {
+                if region_equal(ids, j, suffix_start, matched_len) {
+                    // Scan forward so the most recent (largest) start wins.
+                    best = j
+                    found = true
+                }
+            }
+            if found {
+                let start = best + matched_len
+                let take = min_u64(n - start, options.max_draft)
+                let draft = Vec.with_capacity(take)
+                for i in 0..take {
+                    draft.push(ids[start + i])
+                }
+                return draft
+            }
+        }
+        matched_len -= 1
+    }
+
+    Vec.new<u32>()
+}
+
+// ---------------------------------------------------------------------------
+// Greedy verification and token/cache contract
+// ---------------------------------------------------------------------------
+
+/// What followed the accepted draft prefix in a [[GreedyResult]].
+@derive(Copy, Eq)
+pub enum Correction {
+    /// No fallback or bonus token was emitted (budget or EOS stopped first).
+    None,
+    /// A draft token mismatched; this target token replaced the rejected suffix.
+    Fallback { token: u32 },
+    /// Every draft token matched; this bonus target token was emitted after them.
+    Bonus { token: u32 },
+}
+
+/// Controls for [[verify_greedy]] and [[verify_greedy_logits]].
+@derive(Copy)
+pub struct VerifyOptions {
+    /// Token id that ends generation. `.None` disables EOS handling.
+    pub eos: Option<u32> = .None
+    /// Maximum number of new tokens this verification may emit. 0 emits nothing.
+    /// The default is `u64.MAX`, which is effectively unbounded.
+    pub budget: u64 = 0xffff_ffff_ffff_ffff
+}
+
+/// Default verification controls: no EOS token and an effectively unbounded budget.
+pub fn VerifyOptions.default() -> VerifyOptions {
+    VerifyOptions {}
+}
+
+/// Outcome of greedy verification together with an explicit cache contract.
+///
+/// `matched <= draft.len()` is the number of leading draft tokens equal to the
+/// corresponding target greedy tokens. `accepted <= matched` is the number of
+/// draft tokens actually committed after EOS and budget truncation.
+///
+/// The target cache is assumed to hold `base_len + draft.len()` tokens when
+/// verification starts (the prefix plus every draft token that was fed through the
+/// target). Apply this result by truncating the cache to `base_len + accepted`
+/// (dropping `rollback` tokens, where `rollback == draft.len() - accepted`) and then
+/// appending `emitted[accepted..]` (zero or one fallback/bonus token). The resulting
+/// cache length is `cache_len == base_len + emitted.len()`, and its token sequence is
+/// the old prefix followed by exactly `emitted`. A cache that only holds committed
+/// tokens can simply append `emitted`.
+pub struct GreedyResult {
+    /// Leading draft tokens that equal the target greedy tokens at their positions.
+    pub matched: u64,
+    /// Draft tokens committed to the cache (at most `matched`).
+    pub accepted: u64,
+    /// Draft tokens to discard: `draft.len() - accepted`.
+    pub rollback: u64,
+    /// Committed new tokens: accepted draft prefix plus an optional fallback/bonus token.
+    pub emitted: Vec<u32>,
+    /// Classification of the emitted token after the accepted draft prefix, if any.
+    pub correction: Correction,
+    /// Committed cache length after applying `rollback` and `emitted`: `base_len + emitted.len()`.
+    pub cache_len: u64,
+    /// True when the emitted stream ended with the configured EOS token.
+    pub eos: bool,
+    /// True when no emission budget remains: `emitted.len() == budget`.
+    pub budget_exhausted: bool,
+    /// True when generation must stop: `eos || budget_exhausted`.
+    pub stopped: bool,
+}
+
+/// Greedy argmax over finite logits. Exact ties go to the lowest token index.
+///
+/// Fails on empty logits, lengths above the `u32` token range, and non-finite values.
+/// Allocates nothing on the heap.
+pub fn greedy_token(logits: [f32]) -> u32 fails { Error } {
+    let n = logits.len()
+    if n == 0 {
+        fail Error { message: "logits must not be empty" }
+    }
+    if n > MAX_TOKEN_COUNT {
+        fail Error { message: "logits length exceeds the u32 token range" }
+    }
+    for i in 0..n {
+        if !std.f32.is_finite(logits[i]) {
+            fail Error { message: "logits must be finite; NaN and infinity are not allowed" }
+        }
+    }
+
+    let best: u64 = 0
+    let best_value = logits[0]
+    for i in 1..n {
+        let value = logits[i]
+        if value > best_value {
+            best_value = value
+            best = i
+        }
+    }
+    best.to_u32()
+}
+
+/// Verify `draft` against target greedy tokens `target` and produce the committed tokens.
+///
+/// `target` must contain exactly `draft.len() + 1` tokens: `target[i]` is the target
+/// model's greedy token after the prefix plus `draft[0..i]`, and the last entry is the
+/// bonus token after the full draft. A mismatch at the first position where
+/// `draft[i] != target[i]` yields a fallback token `target[i]`; if every draft token
+/// matches, `target[draft.len()]` is the bonus token.
+///
+/// The candidate stream is the accepted draft prefix followed by that one fallback or
+/// bonus token. Emission is truncated to `options.budget` tokens and stops inclusively
+/// at the first token equal to `options.eos`. EOS takes precedence over later candidate
+/// tokens, and budget takes precedence over tokens beyond the budget; a token that is
+/// both the EOS token and the last affordable token sets both flags.
+///
+/// Fails if `target.len() != draft.len() + 1` or if `base_len` has no room for the
+/// possible `draft.len() + 1` committed tokens without overflowing `u64`.
+pub fn verify_greedy(
+    base_len: u64,
+    draft: [u32],
+    target: [u32],
+    options: VerifyOptions,
+) -> GreedyResult fails { Error } {
+    let d = draft.len()
+    if d == MAX_U64 {
+        fail Error { message: "draft is too long" }
+    }
+    let rows = d + 1
+    if target.len() != rows {
+        fail Error { message: "target must contain draft.len() + 1 greedy tokens" }
+    }
+    if base_len > MAX_U64 - rows {
+        fail Error { message: "base_len plus the candidate stream overflows u64" }
+    }
+
+    let matched: u64 = 0
+    while matched < d && draft[matched] == target[matched] {
+        matched += 1
+    }
+
+    let candidate_count = if matched < d { matched + 1 } else { rows }
+    let emitted = Vec.with_capacity(min_u64(candidate_count, options.budget))
+    let index: u64 = 0
+    let saw_eos = false
+    while index < candidate_count && emitted.len() < options.budget {
+        let token = if index < matched {
+            draft[index]
+        } else if matched < d {
+            target[matched]
+        } else {
+            target[d]
+        }
+        emitted.push(token)
+        if options.eos is .Some(e) {
+            if token == e {
+                saw_eos = true
+                break
+            }
+        }
+        index += 1
+    }
+
+    let accepted = min_u64(emitted.len(), matched)
+    let correction: Correction = .None
+    if emitted.len() > matched {
+        let token = emitted[matched]
+        if matched < d {
+            correction = .Fallback { token }
+        } else {
+            correction = .Bonus { token }
+        }
+    }
+    let budget_exhausted = emitted.len() == options.budget
+    let stopped = saw_eos || budget_exhausted
+
+    GreedyResult {
+        matched
+        accepted
+        rollback: d - accepted
+        emitted
+        correction
+        cache_len: base_len + emitted.len()
+        eos: saw_eos
+        budget_exhausted
+        stopped
+    }
+}
+
+/// Convenience wrapper around [[verify_greedy]] for flattened target logits.
+///
+/// `target_logits` is row-major with `draft.len() + 1` rows of `vocab_size` logits.
+/// Row `i` (for `i <= draft.len()`) holds the target logits after the prefix plus
+/// `draft[0..i]`; the last row produces the bonus token. Each row is reduced with
+/// [[greedy_token]] (lowest index wins exact ties). The extra target-token vector
+/// costs one small allocation in addition to the result's emitted vector.
+///
+/// Fails on `vocab_size == 0`, a shape mismatch, non-finite logits, or any failure
+/// of [[verify_greedy]].
+pub fn verify_greedy_logits(
+    base_len: u64,
+    draft: [u32],
+    target_logits: [f32],
+    vocab_size: u64,
+    options: VerifyOptions,
+) -> GreedyResult fails { Error } {
+    if vocab_size == 0 {
+        fail Error { message: "vocab_size must be at least 1" }
+    }
+    let d = draft.len()
+    if d == MAX_U64 {
+        fail Error { message: "draft is too long" }
+    }
+    let rows = d + 1
+    if vocab_size > MAX_U64 / rows {
+        fail Error { message: "target logits shape overflows u64" }
+    }
+    if target_logits.len() != rows * vocab_size {
+        fail Error { message: "target_logits must contain (draft.len() + 1) * vocab_size values" }
+    }
+
+    let target = Vec.with_capacity(rows)
+    for row in 0..rows {
+        let start = row * vocab_size
+        let end = start + vocab_size
+        let token = greedy_token(target_logits[start..end])?
+        target.push(token)
+    }
+    verify_greedy(base_len, draft, target, options)?
+}
+
+// ---------------------------------------------------------------------------
+// Stochastic speculative accept/reject
+// ---------------------------------------------------------------------------
+
+/// Result of one stochastic speculative accept/reject step.
+@derive(Copy)
+pub struct SpecResult {
+    /// Emitted token: the draft token when accepted, otherwise a residual sample.
+    pub token: u32,
+    /// True when the draft token passed the acceptance test.
+    pub accepted: bool,
+    /// Total positive residual mass `sum(max(0, p_i - q_i))` after normalizing weights.
+    /// This equals the rejection probability of the step and lies in `[0, 1]`.
+    pub residual_mass: f64,
+}
+
+@derive(Copy)
+priv struct Scale {
+    max: f64,
+    sum: f64,
+}
+
+@derive(Copy)
+priv struct Scales {
+    target: Scale,
+    draft: Scale,
+}
+
+/// Validate two non-negative weight vectors and compute overflow-safe scales.
+///
+/// Each vector is scaled by its maximum before summing, so finite weights across the
+/// whole `f64` range normalize without overflow (tiny ratios may still underflow to 0).
+priv fn prepare_weights(target: [f64], draft: [f64]) -> Scales fails { Error } {
+    let n = target.len()
+    if n == 0 {
+        fail Error { message: "distributions must not be empty" }
+    }
+    if n > MAX_TOKEN_COUNT {
+        fail Error { message: "distribution length exceeds the u32 token range" }
+    }
+    if draft.len() != n {
+        fail Error { message: "target and draft distributions must have the same length" }
+    }
+
+    let max_target = 0.0
+    let max_draft = 0.0
+    for i in 0..n {
+        let p = target[i]
+        let q = draft[i]
+        if !std.f64.is_finite(p) || p < 0.0 {
+            fail Error { message: "target weights must be finite and non-negative" }
+        }
+        if !std.f64.is_finite(q) || q < 0.0 {
+            fail Error { message: "draft weights must be finite and non-negative" }
+        }
+        if p > max_target {
+            max_target = p
+        }
+        if q > max_draft {
+            max_draft = q
+        }
+    }
+    if !(max_target > 0.0) {
+        fail Error { message: "target weights must contain a positive value" }
+    }
+    if !(max_draft > 0.0) {
+        fail Error { message: "draft weights must contain a positive value" }
+    }
+
+    let sum_target = 0.0
+    let sum_draft = 0.0
+    for i in 0..n {
+        sum_target += target[i] / max_target
+        sum_draft += draft[i] / max_draft
+    }
+
+    Scales {
+        target: Scale { max: max_target, sum: sum_target }
+        draft: Scale { max: max_draft, sum: sum_draft }
+    }
+}
+
+priv fn probability(weight: f64, scale: Scale) -> f64 {
+    (weight / scale.max) / scale.sum
+}
+
+priv fn positive_residual(target: [f64], draft: [f64], scales: Scales) -> f64 {
+    let mass = 0.0
+    for i in 0..target.len() {
+        let p = probability(target[i], scales.target)
+        let q = probability(draft[i], scales.draft)
+        if p > q {
+            mass += p - q
+        }
+    }
+    mass
+}
+
+priv fn validate_draw(draw: f64) fails { Error } {
+    if !std.f64.is_finite(draw) || draw < 0.0 || draw >= 1.0 {
+        fail Error { message: "draws must be finite and in [0, 1)" }
+    }
+}
+
+/// Normalized residual distribution `max(0, p - q) / sum(max(0, p - q))`.
+///
+/// `target` and `draft` are non-negative finite weight vectors of the same non-empty
+/// length; each is normalized to sum 1 before differencing (input probabilities
+/// summing to 1 are effectively unchanged). The result has the same length, is
+/// non-negative, zero wherever `p_i <= q_i`, and sums to 1 up to floating-point
+/// rounding. Returns an Error when the residual has no mass, which happens exactly
+/// when the normalized target and draft distributions coincide.
+pub fn residual_distribution(target: [f64], draft: [f64]) -> Vec<f64> fails { Error } {
+    let scales = prepare_weights(target, draft)?
+    let mass = positive_residual(target, draft, scales)
+    if !(mass > 0.0) {
+        fail Error { message: "residual distribution is empty; target and draft coincide" }
+    }
+
+    let n = target.len()
+    let out = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = probability(target[i], scales.target)
+        let q = probability(draft[i], scales.draft)
+        if p > q {
+            out.push((p - q) / mass)
+        } else {
+            out.push(0.0)
+        }
+    }
+    out
+}
+
+/// One stochastic speculative accept/reject step with caller-supplied uniform draws.
+///
+/// `target` and `draft` are non-negative finite weight vectors of the same non-empty
+/// length; each is normalized to sum 1 (`p` and `q`). `draft_token` must index a token
+/// with positive draft probability `q[x] > 0`. Both draws must be finite and in
+/// `[0, 1)`; they are validated even when one is not used.
+///
+/// Acceptance is deterministic: accept when `p[x] >= q[x]`, otherwise accept iff
+/// `accept_draw * q[x] < p[x]` (strictly, i.e. `accept_draw < min(1, p[x] / q[x])`).
+/// An accepted step emits `draft_token`. A rejected step samples from the normalized
+/// residual distribution `max(0, p - q) / S` with `residual_draw` by inverse CDF:
+/// the first token whose cumulative residual weight exceeds `residual_draw * S` wins,
+/// with the last positive-residual token as a rounding fallback. Here
+/// `S = sum(max(0, p_i - q_i))`, which is also returned as `residual_mass`.
+///
+/// This has the standard speculative-sampling guarantee: the emitted token marginal
+/// is exactly `p` when `p` and `q` are exact distributions and the draws are
+/// independent uniforms. Allocation-free.
+pub fn speculate_step(
+    target: [f64],
+    draft: [f64],
+    draft_token: u32,
+    accept_draw: f64,
+    residual_draw: f64,
+) -> SpecResult fails { Error } {
+    validate_draw(accept_draw)?
+    validate_draw(residual_draw)?
+    let scales = prepare_weights(target, draft)?
+
+    let n = target.len()
+    let index = draft_token.to_u64()
+    if index >= n {
+        fail Error { message: "draft token index is out of range" }
+    }
+    let p_x = probability(target[index], scales.target)
+    let q_x = probability(draft[index], scales.draft)
+    if !(q_x > 0.0) {
+        fail Error { message: "draft token has zero draft probability" }
+    }
+
+    let mass = positive_residual(target, draft, scales)
+    let accepted = if p_x >= q_x { true } else { accept_draw * q_x < p_x }
+    if accepted {
+        return SpecResult { token: draft_token, accepted: true, residual_mass: mass }
+    }
+    if !(mass > 0.0) {
+        fail Error { message: "residual distribution is empty; target and draft coincide" }
+    }
+
+    let threshold = residual_draw * mass
+    let cumulative = 0.0
+    let last: u32 = 0
+    for i in 0..n {
+        let p = probability(target[i], scales.target)
+        let q = probability(draft[i], scales.draft)
+        if p > q {
+            last = i.to_u32()
+            cumulative += p - q
+            if threshold < cumulative {
+                return SpecResult { token: last, accepted: false, residual_mass: mass }
+            }
+        }
+    }
+    SpecResult { token: last, accepted: false, residual_mass: mass }
+}

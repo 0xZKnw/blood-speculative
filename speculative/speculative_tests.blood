@@ -1,0 +1,1527 @@
+namespace speculative
+
+// ---------------------------------------------------------------------------
+// Test helpers (independent of the implementation wherever practical)
+// ---------------------------------------------------------------------------
+
+priv fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= 1.0e-12
+}
+
+priv fn near_tol(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn min_test(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+@derive(Copy)
+priv struct TestRng {
+    state: u64,
+}
+
+priv fn TestRng.seeded(seed: u64) -> TestRng {
+    TestRng { state: seed ^ 0x5eed_1234_abcd_9876 }
+}
+
+priv fn TestRng.next_u64(mut r: TestRng) -> u64 {
+    r.state = std.u64.wrapping_add(r.state, 0x9e37_79b9_7f4a_7c15)
+    let z = r.state
+    z = std.u64.wrapping_mul(z ^ (z >> 30), 0xbf58_476d_1ce4_e5b9)
+    z = std.u64.wrapping_mul(z ^ (z >> 27), 0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
+}
+
+priv fn TestRng.below(mut r: TestRng, n: u64) -> u64 {
+    r.next_u64() % n
+}
+
+priv fn lookup_error(ids: [u32], options: LookupOptions) -> str {
+    try {
+        let draft = prompt_lookup(ids, options)?
+        "unexpected success ${draft.len()}"
+    } catch {
+        Error { message } => message
+    }
+}
+
+priv fn verify_error(base_len: u64, draft: [u32], target: [u32], options: VerifyOptions) -> str {
+    try {
+        let r = verify_greedy(base_len, draft, target, options)?
+        "unexpected success ${r.emitted.len()}"
+    } catch {
+        Error { message } => message
+    }
+}
+
+priv fn logits_error(base_len: u64, draft: [u32], logits: [f32], vocab: u64, options: VerifyOptions) -> str {
+    try {
+        let r = verify_greedy_logits(base_len, draft, logits, vocab, options)?
+        "unexpected success ${r.emitted.len()}"
+    } catch {
+        Error { message } => message
+    }
+}
+
+priv fn greedy_token_error(logits: [f32]) -> str {
+    try {
+        let token = greedy_token(logits)?
+        "unexpected success $token"
+    } catch {
+        Error { message } => message
+    }
+}
+
+priv fn residual_error(target: [f64], draft: [f64]) -> str {
+    try {
+        let r = residual_distribution(target, draft)?
+        "unexpected success ${r.len()}"
+    } catch {
+        Error { message } => message
+    }
+}
+
+priv fn spec_error(target: [f64], draft: [f64], token: u32, accept_draw: f64, residual_draw: f64) -> str {
+    try {
+        let r = speculate_step(target, draft, token, accept_draw, residual_draw)?
+        "unexpected success ${r.token}"
+    } catch {
+        Error { message } => message
+    }
+}
+
+priv fn correction_kind(c: Correction) -> u32 {
+    match c {
+        Correction.None => 0u32,
+        Correction.Fallback { .. } => 1u32,
+        Correction.Bonus { .. } => 2u32,
+    }
+}
+
+priv fn correction_token(c: Correction) -> Option<u32> {
+    match c {
+        Correction.None => .None,
+        Correction.Fallback { token } => .Some(token),
+        Correction.Bonus { token } => .Some(token),
+    }
+}
+
+priv fn correction_is(c: Correction, token: u32) -> bool {
+    match correction_token(c) {
+        .Some(t) => t == token,
+        .None => false,
+    }
+}
+
+priv fn correction_is_none(c: Correction) -> bool {
+    correction_kind(c) == 0
+}
+
+priv fn option_is_none(o: Option<u32>) -> bool {
+    match o {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+// A cache that ingested the whole draft is repaired using only the documented
+// public result fields: truncate prefix.len() + accepted, then append the
+// optional fallback/bonus token carried by emitted[accepted].
+priv fn applied_cache(prefix: [u32], draft: [u32], r: GreedyResult) -> Vec<u32> {
+    let cache = Vec.with_capacity(prefix.len() + draft.len() + 1)
+    for i in 0..prefix.len() {
+        cache.push(prefix[i])
+    }
+    for i in 0..draft.len() {
+        cache.push(draft[i])
+    }
+    cache.truncate(prefix.len() + r.accepted)
+    if r.emitted.len() > r.accepted {
+        cache.push(r.emitted[r.accepted])
+    }
+    cache
+}
+
+priv fn cache_ok(prefix: [u32], draft: [u32], r: GreedyResult, options: VerifyOptions) -> bool {
+    let base = prefix.len()
+    let extra = r.emitted.len() - r.accepted
+    if r.rollback != draft.len() - r.accepted {
+        return false
+    }
+    if r.accepted > r.matched || r.matched > draft.len() {
+        return false
+    }
+    if extra > 1 || r.emitted.len() != r.accepted + extra {
+        return false
+    }
+    if r.cache_len != base + r.emitted.len() {
+        return false
+    }
+    if r.emitted.len() > options.budget {
+        return false
+    }
+    if r.budget_exhausted != (r.emitted.len() == options.budget) {
+        return false
+    }
+    if r.stopped != (r.eos || r.budget_exhausted) {
+        return false
+    }
+    for i in 0..r.accepted {
+        if r.emitted[i] != draft[i] {
+            return false
+        }
+    }
+    match options.eos {
+        .Some(eos_token) => {
+            if r.eos {
+                if r.emitted.len() == 0 {
+                    return false
+                }
+                let last = r.emitted.len() - 1
+                if r.emitted[last] != eos_token {
+                    return false
+                }
+                for i in 0..last {
+                    if r.emitted[i] == eos_token {
+                        return false
+                    }
+                }
+            }
+        }
+        .None => {
+            if r.eos {
+                return false
+            }
+        }
+    }
+    match r.correction {
+        Correction.None => {
+            if extra != 0 {
+                return false
+            }
+        }
+        Correction.Fallback { token } => {
+            if extra != 1 || r.matched >= draft.len() || r.accepted != r.matched {
+                return false
+            }
+            if token != r.emitted[r.accepted] {
+                return false
+            }
+        }
+        Correction.Bonus { token } => {
+            if extra != 1 || r.matched != draft.len() || r.accepted != r.matched {
+                return false
+            }
+            if token != r.emitted[r.accepted] {
+                return false
+            }
+        }
+    }
+    let cache = applied_cache(prefix, draft, r)
+    if cache.len() != r.cache_len {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if cache[i] != prefix[i] {
+            return false
+        }
+    }
+    for i in 0..r.emitted.len() {
+        if cache[base + i] != r.emitted[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Naive backward-scanning reference for prompt lookup.
+priv fn ref_lookup(ids: [u32], options: LookupOptions) -> Vec<u32> {
+    let n = ids.len()
+    if options.max_draft == 0 || n < 2 {
+        return Vec.new<u32>()
+    }
+    let max_len = min_test(options.max_match, n / 2)
+    if max_len < options.min_match {
+        return Vec.new<u32>()
+    }
+    let len = max_len
+    while len >= options.min_match {
+        let suffix_start = n - len
+        let lower = if suffix_start > options.max_lookback {
+            suffix_start - options.max_lookback
+        } else {
+            0
+        }
+        let last_start = suffix_start - len
+        if lower <= last_start {
+            let j = last_start + 1
+            let searching = true
+            while j > lower && searching {
+                j -= 1
+                let equal = true
+                for k in 0..len {
+                    if ids[j + k] != ids[suffix_start + k] {
+                        equal = false
+                    }
+                }
+                if equal {
+                    let start = j + len
+                    let count = min_test(n - start, options.max_draft)
+                    let out = Vec.with_capacity(count)
+                    for i in 0..count {
+                        out.push(ids[start + i])
+                    }
+                    return out
+                }
+            }
+        }
+        len -= 1
+    }
+    Vec.new<u32>()
+}
+
+// Naive reference verification that explicitly materializes the candidate stream.
+struct RefVerify {
+    matched: u64
+    accepted: u64
+    rollback: u64
+    emitted: Vec<u32>
+    kind: u32
+    token: Option<u32>
+    cache_len: u64
+    eos: bool
+    budget_exhausted: bool
+    stopped: bool
+}
+
+priv fn ref_verify(base_len: u64, draft: [u32], target: [u32], options: VerifyOptions) -> RefVerify {
+    let d = draft.len()
+    let matched: u64 = 0
+    while matched < d && draft[matched] == target[matched] {
+        matched += 1
+    }
+
+    let candidates = Vec.new<u32>()
+    if matched < d {
+        for i in 0..matched {
+            candidates.push(draft[i])
+        }
+        candidates.push(target[matched])
+    } else {
+        for i in 0..d {
+            candidates.push(draft[i])
+        }
+        candidates.push(target[d])
+    }
+
+    let limit = min_test(candidates.len(), options.budget)
+    let emitted = Vec.new<u32>()
+    let saw_eos = false
+    for i in 0..limit {
+        let token = candidates[i]
+        emitted.push(token)
+        if options.eos is .Some(e) {
+            if token == e {
+                saw_eos = true
+                break
+            }
+        }
+    }
+
+    let accepted = min_test(emitted.len(), matched)
+    let n_emitted = emitted.len()
+    let kind: u32 = 0
+    let token: Option<u32> = .None
+    if n_emitted > matched {
+        token = .Some(emitted[matched])
+        if matched < d {
+            kind = 1
+        } else {
+            kind = 2
+        }
+    }
+    let budget_exhausted = n_emitted == options.budget
+    RefVerify {
+        matched
+        accepted
+        rollback: d - accepted
+        emitted
+        kind
+        token
+        cache_len: base_len + n_emitted
+        eos: saw_eos
+        budget_exhausted
+        stopped: saw_eos || budget_exhausted
+    }
+}
+
+// Deterministic position-indexed oracle used by the end-to-end loop test. It is
+// intentionally not a model: position 18 is a surprise inside a draft and
+// position 22 is EOS.
+priv fn script_next(pos: u64) -> u32 {
+    match pos {
+        11 => 6u32,
+        12 => 1u32,
+        13 => 2u32,
+        14 => 3u32,
+        15 => 4u32,
+        16 => 5u32,
+        17 => 6u32,
+        18 => 7u32,
+        19 => 8u32,
+        20 => 1u32,
+        21 => 2u32,
+        22 => 9u32,
+        _ => 9u32,
+    }
+}
+
+priv fn baseline_tokens(prefix: [u32], eos: Option<u32>, budget: u64) -> Vec<u32> {
+    let out = Vec.with_capacity(budget)
+    let pos: u64 = prefix.len()
+    let stop = false
+    while out.len() < budget && !stop {
+        let next = script_next(pos)
+        out.push(next)
+        pos += 1
+        if eos is .Some(e) {
+            if next == e {
+                stop = true
+            }
+        }
+    }
+    out
+}
+
+struct LoopStats {
+    tokens: Vec<u32>
+    bonus_steps: u64
+    fallback_steps: u64
+    eos_stop: bool
+    rolled_back: u64
+}
+
+priv fn speculative_loop(
+    prefix: [u32],
+    lookup: LookupOptions,
+    eos: Option<u32>,
+    budget: u64,
+) -> LoopStats fails { Error } {
+    let history = Vec.with_capacity(prefix.len() + budget)
+    for i in 0..prefix.len() {
+        history.push(prefix[i])
+    }
+    let out = Vec.with_capacity(budget)
+    let bonus_steps: u64 = 0
+    let fallback_steps: u64 = 0
+    let rolled_back: u64 = 0
+    let eos_stop = false
+    let stop = false
+
+    while out.len() < budget && !stop {
+        let remaining = budget - out.len()
+        let draft = prompt_lookup(history, lookup)?
+        let target = Vec.with_capacity(draft.len() + 1)
+        for i in 0..=draft.len() {
+            target.push(script_next(history.len() + i))
+        }
+        let vopts = VerifyOptions { eos, budget: remaining }
+        let r = verify_greedy(history.len(), draft, target, vopts)?
+        if !cache_ok(history, draft, r, vopts) {
+            fail Error { message: "cache contract failed during speculative loop" }
+        }
+        let kind = correction_kind(r.correction)
+        if kind == 1 {
+            fallback_steps += 1
+        } else if kind == 2 {
+            bonus_steps += 1
+        }
+        rolled_back += r.rollback
+        let count = r.emitted.len()
+        for i in 0..count {
+            let token = r.emitted[i]
+            history.push(token)
+            out.push(token)
+        }
+        if r.eos {
+            eos_stop = true
+        }
+        if r.stopped {
+            stop = true
+        }
+    }
+
+    LoopStats { tokens: out, bonus_steps, fallback_steps, eos_stop, rolled_back }
+}
+
+// ---------------------------------------------------------------------------
+// Allocation-budget wrappers
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 1)
+priv fn lookup_budget(ids: [u32], options: LookupOptions) -> u64 fails { Error } {
+    let draft = prompt_lookup(ids, options)?
+    draft.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup_empty_budget(ids: [u32], options: LookupOptions) -> u64 fails { Error } {
+    let draft = prompt_lookup(ids, options)?
+    draft.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn greedy_budget(logits: [f32]) -> u32 fails { Error } {
+    greedy_token(logits)?
+}
+
+@budget(max_heap_allocs: 1)
+priv fn verify_budget(base: u64, draft: [u32], target: [u32], options: VerifyOptions) -> u64 fails { Error } {
+    let r = verify_greedy(base, draft, target, options)?
+    r.emitted.len() + r.cache_len + r.rollback
+}
+
+@budget(max_heap_allocs: 2)
+priv fn verify_logits_budget(
+    base: u64,
+    draft: [u32],
+    logits: [f32],
+    vocab: u64,
+    options: VerifyOptions,
+) -> u64 fails { Error } {
+    let r = verify_greedy_logits(base, draft, logits, vocab, options)?
+    r.emitted.len() + r.cache_len
+}
+
+@budget(max_heap_allocs: 0)
+priv fn speculate_budget(
+    target: [f64],
+    draft: [f64],
+    token: u32,
+    accept_draw: f64,
+    residual_draw: f64,
+) -> u32 fails { Error } {
+    let r = speculate_step(target, draft, token, accept_draw, residual_draw)?
+    r.token
+}
+
+@budget(max_heap_allocs: 1)
+priv fn residual_budget(target: [f64], draft: [f64]) -> u64 fails { Error } {
+    let r = residual_distribution(target, draft)?
+    r.len()
+}
+
+// ---------------------------------------------------------------------------
+// Prompt lookup tests
+// ---------------------------------------------------------------------------
+
+test "prompt lookup drafts the continuation of the longest most recent suffix" {
+    let opts = LookupOptions.default()
+    assert opts.max_draft == 8
+    assert opts.max_match == 8
+    assert opts.min_match == 1
+    assert opts.max_lookback == 1024
+
+    // Longest suffix wins: length 3 matches at 0 (continuation 4,5), while the
+    // shorter suffix 2,3 at 5 would have produced 6,7.
+    let longest: [u32; 12] = [1, 2, 3, 4, 5, 2, 3, 6, 7, 1, 2, 3]
+    let l_opts = LookupOptions { max_draft: 2, max_match: 3, min_match: 1, max_lookback: 32 }
+    let draft = prompt_lookup(longest, l_opts)?
+    assert draft.len() == 2
+    assert draft[0] == 4 && draft[1] == 5
+
+    // Most recent occurrence wins: both 0 and 4 start 7,8; only the nearby one
+    // (continuation 11,12) may be drafted.
+    let recent: [u32; 10] = [7, 8, 9, 10, 7, 8, 11, 12, 7, 8]
+    let r_opts = LookupOptions { max_draft: 2, max_match: 2, min_match: 1, max_lookback: 64 }
+    let recent_draft = prompt_lookup(recent, r_opts)?
+    assert recent_draft.len() == 2
+    assert recent_draft[0] == 11 && recent_draft[1] == 12
+
+    // max_draft truncates only the copied tail, not the match decision.
+    let short_opts = LookupOptions { max_draft: 1, max_match: 3, min_match: 1, max_lookback: 32 }
+    let one = prompt_lookup(longest, short_opts)?
+    assert one.len() == 1 && one[0] == 4
+
+    // A realistic word-id trace with a repeated phrase.
+    let phrase: [u32; 14] = [40, 41, 42, 43, 50, 51, 40, 41, 42, 43, 50, 51, 40, 41]
+    let p_opts = LookupOptions { max_draft: 4, max_match: 4, min_match: 2, max_lookback: 64 }
+    let phrase_draft = prompt_lookup(phrase, p_opts)?
+    assert phrase_draft.len() == 4
+    assert phrase_draft[0] == 42 && phrase_draft[1] == 43
+    assert phrase_draft[2] == 50 && phrase_draft[3] == 51
+}
+
+test "prompt lookup enforces suffix, prefix, lookback and draft bounds" {
+    // max_draft == 0 disables drafting but options are still validated.
+    let off = LookupOptions { max_draft: 0, max_match: 2, min_match: 1, max_lookback: 8 }
+    let disabled = prompt_lookup([1u32, 2, 3, 1, 2], off)?
+    assert disabled.len() == 0
+
+    // No match at all.
+    let base = LookupOptions { max_draft: 4, max_match: 3, min_match: 1, max_lookback: 16 }
+    let none = prompt_lookup([1u32, 2, 3, 4, 5, 6], base)?
+    assert none.len() == 0
+
+    // Empty and single-token inputs never draft.
+    let empty: [u32; 0] = []
+    assert prompt_lookup(empty, base)?.len() == 0
+    assert prompt_lookup([9u32], base)?.len() == 0
+
+    // [5,6,5,6,5,6]: suffix length 2 (5,6) occurs at index 2 and drafts the suffix.
+    let periodic: [u32; 6] = [5, 6, 5, 6, 5, 6]
+    let lookback2 = LookupOptions { max_draft: 2, max_match: 2, min_match: 2, max_lookback: 2 }
+    let hit = prompt_lookup(periodic, lookback2)?
+    assert hit.len() == 2 && hit[0] == 5 && hit[1] == 6
+
+    // Same data, max_lookback 1: the length-2 start (2) falls outside the window
+    // and length 1 (suffix 6) sees only index 4 (5), so nothing matches.
+    let lookback1 = LookupOptions { max_draft: 2, max_match: 2, min_match: 1, max_lookback: 1 }
+    assert prompt_lookup(periodic, lookback1)?.len() == 0
+
+    // max_match 1 forces the shorter suffix; lookback 2 finds index 3 (6) and
+    // drafts [5,6], proving max_match really bounds the suffix.
+    let short_match = LookupOptions { max_draft: 2, max_match: 1, min_match: 1, max_lookback: 2 }
+    let short_hit = prompt_lookup(periodic, short_match)?
+    assert short_hit.len() == 2 && short_hit[0] == 5 && short_hit[1] == 6
+
+    // min_match prevents falling back to a length-1 match.
+    let strict = LookupOptions { max_draft: 2, max_match: 1, min_match: 1, max_lookback: 16 }
+    let strict_hit = prompt_lookup([1u32, 2, 1, 3, 1], strict)?
+    assert strict_hit.len() == 2 && strict_hit[0] == 3 && strict_hit[1] == 1
+    let min_two = LookupOptions { max_draft: 2, max_match: 2, min_match: 2, max_lookback: 16 }
+    assert prompt_lookup([1u32, 2, 1, 3, 1], min_two)?.len() == 0
+
+    // A match must fit entirely in the prefix before the current suffix.
+    let tiny: [u32; 3] = [1, 1, 1]
+    let t_opts = LookupOptions { max_draft: 2, max_match: 2, min_match: 1, max_lookback: 8 }
+    // max suffix length is min(2, 3/2) = 1; suffix [1] at 2 sees prefix [1,1]
+    // and the most recent start (index 1) leaves only the suffix's last token.
+    let t_draft = prompt_lookup(tiny, t_opts)?
+    assert t_draft.len() == 1 && t_draft[0] == 1
+
+    // max_draft larger than the available continuation never extends past ids:
+    // the 4-token tail [6,7,4,5] is all that remains after the match at index 0.
+    let long_draft = LookupOptions { max_draft: 1000000, max_match: 2, min_match: 1, max_lookback: 8 }
+    let available = prompt_lookup([4u32, 5, 6, 7, 4, 5], long_draft)?
+    assert available.len() == 4
+    assert available[0] == 6 && available[1] == 7
+    assert available[2] == 4 && available[3] == 5
+
+    // A match can begin at index 0 and boundary max_draft == 1.
+    let first = LookupOptions { max_draft: 1, max_match: 2, min_match: 2, max_lookback: 4 }
+    let f_draft = prompt_lookup([8u32, 9, 10, 11, 8, 9], first)?
+    assert f_draft.len() == 1 && f_draft[0] == 10
+}
+
+test "prompt lookup rejects invalid options and respects allocation budgets" {
+    let ids: [u32; 6] = [1, 2, 3, 1, 2, 3]
+    let valid = LookupOptions { max_draft: 2, max_match: 2, min_match: 1, max_lookback: 8 }
+
+    let bad_max_match = LookupOptions { max_match: 0, min_match: 0 }
+    assert lookup_error(ids, bad_max_match).contains("max_match")
+    let bad_min_zero = LookupOptions { max_match: 2, min_match: 0 }
+    assert lookup_error(ids, bad_min_zero).contains("min_match")
+    let bad_order = LookupOptions { max_match: 2, min_match: 3 }
+    assert lookup_error(ids, bad_order).contains("min_match")
+    let bad_lookback = LookupOptions { max_lookback: 0 }
+    assert lookup_error(ids, bad_lookback).contains("max_lookback")
+
+    // Validation happens even when max_draft == 0.
+    let disabled_bad = LookupOptions { max_draft: 0, max_match: 0, min_match: 0 }
+    assert lookup_error(ids, disabled_bad).contains("max_match")
+
+    assert lookup_budget(ids, valid)? == 2
+    assert lookup_empty_budget([1u32, 2, 3, 4], valid)? == 0
+    let off = LookupOptions { max_draft: 0, max_match: 2, min_match: 1, max_lookback: 8 }
+    assert lookup_empty_budget(ids, off)? == 0
+}
+
+test "prompt lookup agrees with an independent reference on seeded traces" (seed: u64) {
+    let rng = TestRng.seeded(seed)
+    for _case in 0..64 {
+        let n = rng.below(41)
+        let alphabet = 1 + rng.below(5)
+        let ids = Vec.with_capacity(n)
+        for _i in 0..n {
+            ids.push((rng.below(alphabet)).to_u32())
+        }
+        let max_draft = rng.below(9)
+        let max_match = 1 + rng.below(8)
+        let min_match = 1 + rng.below(max_match)
+        let max_lookback = 1 + rng.below(14)
+        let opts = LookupOptions { max_draft, max_match, min_match, max_lookback }
+        let got = prompt_lookup(ids, opts)?
+        let want = ref_lookup(ids, opts)
+        assert got.len() == want.len()
+        for i in 0..got.len() {
+            assert got[i] == want[i]
+        }
+        assert got.len() <= max_draft
+        // Every drafted token is copied from the input sequence.
+        if got.len() > 0 {
+            for i in 0..got.len() {
+                let token = got[i]
+                let token64 = token.to_u64()
+                assert token64 < alphabet
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Greedy verification tests
+// ---------------------------------------------------------------------------
+
+test "greedy verification accepts a full match and emits the bonus token" {
+    let prefix: [u32; 3] = [1, 2, 3]
+    let draft: [u32; 3] = [10, 11, 12]
+    let target: [u32; 4] = [10, 11, 12, 13]
+    let opts = VerifyOptions.default()
+    assert option_is_none(opts.eos)
+    assert opts.budget == 0xffff_ffff_ffff_ffff
+
+    let r = verify_greedy(prefix.len(), draft, target, opts)?
+    assert r.matched == 3
+    assert r.accepted == 3
+    assert r.rollback == 0
+    assert r.emitted.len() == 4
+    assert r.emitted[0] == 10 && r.emitted[1] == 11
+    assert r.emitted[2] == 12 && r.emitted[3] == 13
+    assert correction_kind(r.correction) == 2
+    assert correction_is(r.correction, 13)
+    assert r.cache_len == 7
+    assert !r.eos && !r.budget_exhausted && !r.stopped
+    assert cache_ok(prefix, draft, r, opts)
+
+    // All matched at the u32 extremes is still ordinary data.
+    let extreme_draft: [u32; 2] = [0, 0xffff_ffff]
+    let extreme_target: [u32; 3] = [0, 0xffff_ffff, 0]
+    let ex = verify_greedy(1, extreme_draft, extreme_target, opts)?
+    assert ex.matched == 2 && ex.accepted == 2 && ex.rollback == 0
+    assert ex.emitted.len() == 3 && ex.emitted[2] == 0
+    assert ex.cache_len == 4
+    assert correction_kind(ex.correction) == 2 && correction_token(ex.correction) is .Some(0)
+
+    // Empty draft: verification is just the bonus token.
+    let no_draft: [u32; 0] = []
+    let bonus_only: [u32; 1] = [42]
+    let empty = verify_greedy(3, no_draft, bonus_only, opts)?
+    assert empty.matched == 0 && empty.accepted == 0 && empty.rollback == 0
+    assert empty.emitted.len() == 1 && empty.emitted[0] == 42
+    assert correction_kind(empty.correction) == 2
+    assert correction_is(empty.correction, 42)
+    assert empty.cache_len == 4
+    assert cache_ok(prefix, no_draft, empty, opts)
+
+    // Bonus may equal the final draft token; it is still a bonus, not a duplicate match.
+    let dup_draft: [u32; 2] = [5, 6]
+    let dup_target: [u32; 3] = [5, 6, 6]
+    let dup = verify_greedy(0, dup_draft, dup_target, opts)?
+    assert dup.matched == 2 && dup.accepted == 2 && dup.rollback == 0
+    assert dup.emitted.len() == 3 && dup.emitted[2] == 6
+    assert correction_kind(dup.correction) == 2
+    assert dup.cache_len == 3
+    assert cache_ok([], dup_draft, dup, opts)
+}
+
+test "greedy verification falls back at the first mismatch and rolls back the suffix" {
+    let prefix: [u32; 2] = [7, 8]
+    let opts = VerifyOptions.default()
+
+    // Mismatch at position 0 rejects the whole draft.
+    let d0: [u32; 3] = [1, 2, 3]
+    let t0: [u32; 4] = [9, 2, 3, 4]
+    let r0 = verify_greedy(prefix.len(), d0, t0, opts)?
+    assert r0.matched == 0 && r0.accepted == 0 && r0.rollback == 3
+    assert r0.emitted.len() == 1 && r0.emitted[0] == 9
+    assert correction_kind(r0.correction) == 1 && correction_token(r0.correction) is .Some(9)
+    assert r0.cache_len == 3
+    assert cache_ok(prefix, d0, r0, opts)
+    let c0 = applied_cache(prefix, d0, r0)
+    assert c0.len() == 3 && c0[0] == 7 && c0[1] == 8 && c0[2] == 9
+
+    // Mismatch in the middle ignores later coincidental matches.
+    let d1: [u32; 4] = [1, 2, 3, 4]
+    let t1: [u32; 5] = [1, 9, 3, 4, 5]
+    let r1 = verify_greedy(prefix.len(), d1, t1, opts)?
+    assert r1.matched == 1 && r1.accepted == 1 && r1.rollback == 3
+    assert r1.emitted.len() == 2 && r1.emitted[0] == 1 && r1.emitted[1] == 9
+    assert correction_kind(r1.correction) == 1 && correction_token(r1.correction) is .Some(9)
+    assert r1.cache_len == 4
+    assert cache_ok(prefix, d1, r1, opts)
+    let c1 = applied_cache(prefix, d1, r1)
+    assert c1.len() == 4
+    assert c1[0] == 7 && c1[1] == 8 && c1[2] == 1 && c1[3] == 9
+
+    // Mismatch at the last draft position rolls back exactly one draft token.
+    let d2: [u32; 3] = [1, 2, 3]
+    let t2: [u32; 4] = [1, 2, 9, 4]
+    let r2 = verify_greedy(prefix.len(), d2, t2, opts)?
+    assert r2.matched == 2 && r2.accepted == 2 && r2.rollback == 1
+    assert r2.emitted.len() == 3 && r2.emitted[2] == 9
+    assert correction_kind(r2.correction) == 1 && correction_token(r2.correction) is .Some(9)
+    assert r2.cache_len == 5
+    assert cache_ok(prefix, d2, r2, opts)
+
+    // Mismatch at position 0 with a one-token draft.
+    let d3: [u32; 1] = [4]
+    let t3: [u32; 2] = [5, 6]
+    let r3 = verify_greedy(0, d3, t3, opts)?
+    assert r3.matched == 0 && r3.accepted == 0 && r3.rollback == 1
+    assert r3.emitted.len() == 1 && r3.emitted[0] == 5
+    assert correction_kind(r3.correction) == 1
+    assert r3.cache_len == 1
+    assert cache_ok([], d3, r3, opts)
+}
+
+test "greedy verification stops at EOS in draft, fallback and bonus positions" {
+    let prefix: [u32; 2] = [7, 8]
+
+    // EOS inside the matched draft: later matched tokens are rolled back.
+    let opts0 = VerifyOptions { eos: .Some(0), budget: 100 }
+    let d0: [u32; 3] = [4, 0, 5]
+    let t0: [u32; 4] = [4, 0, 5, 6]
+    let r0 = verify_greedy(prefix.len(), d0, t0, opts0)?
+    assert r0.matched == 3
+    assert r0.accepted == 2 && r0.rollback == 1
+    assert r0.emitted.len() == 2 && r0.emitted[0] == 4 && r0.emitted[1] == 0
+    assert correction_kind(r0.correction) == 0
+    assert r0.eos && !r0.budget_exhausted && r0.stopped
+    assert r0.cache_len == 4
+    assert cache_ok(prefix, d0, r0, opts0)
+
+    // EOS as the very first draft token.
+    let d1: [u32; 2] = [0, 7]
+    let t1: [u32; 3] = [0, 7, 8]
+    let r1 = verify_greedy(prefix.len(), d1, t1, opts0)?
+    assert r1.matched == 2 && r1.accepted == 1 && r1.rollback == 1
+    assert r1.emitted.len() == 1 && r1.emitted[0] == 0
+    assert correction_kind(r1.correction) == 0
+    assert r1.eos && r1.stopped && r1.cache_len == 3
+    assert cache_ok(prefix, d1, r1, opts0)
+
+    // EOS as the fallback token after a mismatch.
+    let d2: [u32; 3] = [4, 5, 6]
+    let t2: [u32; 4] = [4, 0, 6, 7]
+    let r2 = verify_greedy(prefix.len(), d2, t2, opts0)?
+    assert r2.matched == 1 && r2.accepted == 1 && r2.rollback == 2
+    assert r2.emitted.len() == 2 && r2.emitted[0] == 4 && r2.emitted[1] == 0
+    assert correction_kind(r2.correction) == 1 && correction_token(r2.correction) is .Some(0)
+    assert r2.eos && r2.stopped && r2.cache_len == 4
+    assert cache_ok(prefix, d2, r2, opts0)
+
+    // EOS as the bonus token after a full match.
+    let d3: [u32; 2] = [4, 5]
+    let t3: [u32; 3] = [4, 5, 0]
+    let r3 = verify_greedy(prefix.len(), d3, t3, opts0)?
+    assert r3.matched == 2 && r3.accepted == 2 && r3.rollback == 0
+    assert r3.emitted.len() == 3 && r3.emitted[2] == 0
+    assert correction_kind(r3.correction) == 2 && correction_token(r3.correction) is .Some(0)
+    assert r3.eos && r3.stopped && r3.cache_len == 5
+    assert cache_ok(prefix, d3, r3, opts0)
+
+    // EOS only in a rejected suffix after a non-EOS fallback does not stop.
+    let d4: [u32; 3] = [4, 5, 0]
+    let t4: [u32; 4] = [4, 9, 0, 0]
+    let r4 = verify_greedy(prefix.len(), d4, t4, opts0)?
+    assert r4.matched == 1 && r4.accepted == 1 && r4.rollback == 2
+    assert r4.emitted.len() == 2 && r4.emitted[1] == 9
+    assert correction_kind(r4.correction) == 1
+    assert !r4.eos && !r4.stopped && r4.cache_len == 4
+    assert cache_ok(prefix, d4, r4, opts0)
+
+    // With EOS disabled, token 0 is ordinary and does not stop.
+    let no_eos = VerifyOptions { eos: .None, budget: 100 }
+    let r5 = verify_greedy(prefix.len(), d0, t0, no_eos)?
+    assert r5.matched == 3 && r5.accepted == 3 && r5.rollback == 0
+    assert r5.emitted.len() == 4 && r5.emitted[1] == 0
+    assert !r5.eos && !r5.stopped
+    assert cache_ok(prefix, d0, r5, no_eos)
+
+    // EOS token coinciding with the budget edge sets both flags.
+    let edge = VerifyOptions { eos: .Some(0), budget: 2 }
+    let r6 = verify_greedy(prefix.len(), d0, t0, edge)?
+    assert r6.accepted == 2 && r6.rollback == 1 && r6.emitted.len() == 2
+    assert r6.eos && r6.budget_exhausted && r6.stopped
+    assert cache_ok(prefix, d0, r6, edge)
+    let roomy = VerifyOptions { eos: .Some(0), budget: 3 }
+    let r7 = verify_greedy(prefix.len(), d0, t0, roomy)?
+    assert r7.eos && !r7.budget_exhausted && r7.stopped
+    assert cache_ok(prefix, d0, r7, roomy)
+}
+
+test "greedy verification enforces the token budget before fallback and bonus" {
+    let prefix: [u32; 1] = [6]
+    let draft: [u32; 2] = [1, 2]
+    let target: [u32; 3] = [1, 2, 3]
+
+    // budget 0 emits nothing and rolls back every draft token.
+    let z = VerifyOptions { eos: .None, budget: 0 }
+    let r0 = verify_greedy(prefix.len(), draft, target, z)?
+    assert r0.matched == 2 && r0.accepted == 0 && r0.rollback == 2
+    assert r0.emitted.len() == 0
+    assert correction_kind(r0.correction) == 0
+    assert r0.budget_exhausted && !r0.eos && r0.stopped
+    assert r0.cache_len == 1
+    assert cache_ok(prefix, draft, r0, z)
+
+    // budget 1 accepts only the first draft token.
+    let one = VerifyOptions { eos: .None, budget: 1 }
+    let r1 = verify_greedy(prefix.len(), draft, target, one)?
+    assert r1.matched == 2 && r1.accepted == 1 && r1.rollback == 1
+    assert r1.emitted.len() == 1 && r1.emitted[0] == 1
+    assert correction_kind(r1.correction) == 0
+    assert r1.budget_exhausted && r1.stopped && r1.cache_len == 2
+    assert cache_ok(prefix, draft, r1, one)
+
+    // budget 2 accepts the full draft but cannot emit the bonus.
+    let two = VerifyOptions { eos: .None, budget: 2 }
+    let r2 = verify_greedy(prefix.len(), draft, target, two)?
+    assert r2.matched == 2 && r2.accepted == 2 && r2.rollback == 0
+    assert r2.emitted.len() == 2 && r2.emitted[1] == 2
+    assert correction_kind(r2.correction) == 0
+    assert r2.budget_exhausted && r2.stopped && r2.cache_len == 3
+    assert cache_ok(prefix, draft, r2, two)
+
+    // budget 3 emits the bonus and stops because no budget remains.
+    let three = VerifyOptions { eos: .None, budget: 3 }
+    let r3 = verify_greedy(prefix.len(), draft, target, three)?
+    assert r3.matched == 2 && r3.accepted == 2 && r3.rollback == 0
+    assert r3.emitted.len() == 3 && r3.emitted[2] == 3
+    assert correction_kind(r3.correction) == 2 && correction_token(r3.correction) is .Some(3)
+    assert r3.budget_exhausted && r3.stopped && r3.cache_len == 4
+    assert cache_ok(prefix, draft, r3, three)
+
+    // budget 4 emits the same stream and leaves one token of budget.
+    let four = VerifyOptions { eos: .None, budget: 4 }
+    let r4 = verify_greedy(prefix.len(), draft, target, four)?
+    assert r4.emitted.len() == 3 && correction_kind(r4.correction) == 2
+    assert !r4.budget_exhausted && !r4.stopped && r4.cache_len == 4
+    assert cache_ok(prefix, draft, r4, four)
+
+    // Budget truncating before a fallback: fallback kind is None.
+    let fdraft: [u32; 3] = [1, 2, 3]
+    let ftarget: [u32; 4] = [1, 9, 3, 4]
+    let f1 = VerifyOptions { eos: .None, budget: 1 }
+    let fr1 = verify_greedy(prefix.len(), fdraft, ftarget, f1)?
+    assert fr1.matched == 1 && fr1.accepted == 1 && fr1.rollback == 2
+    assert fr1.emitted.len() == 1 && fr1.emitted[0] == 1
+    assert correction_kind(fr1.correction) == 0
+    assert fr1.budget_exhausted && fr1.stopped && fr1.cache_len == 2
+    assert cache_ok(prefix, fdraft, fr1, f1)
+
+    // Budget exactly fitting prefix + fallback emits the fallback.
+    let f2 = VerifyOptions { eos: .None, budget: 2 }
+    let fr2 = verify_greedy(prefix.len(), fdraft, ftarget, f2)?
+    assert fr2.accepted == 1 && fr2.rollback == 2
+    assert fr2.emitted.len() == 2 && fr2.emitted[1] == 9
+    assert correction_kind(fr2.correction) == 1 && correction_token(fr2.correction) is .Some(9)
+    assert fr2.budget_exhausted && fr2.stopped && fr2.cache_len == 3
+    assert cache_ok(prefix, fdraft, fr2, f2)
+
+    // One token of slack after the fallback leaves the step running.
+    let f3 = VerifyOptions { eos: .None, budget: 3 }
+    let fr3 = verify_greedy(prefix.len(), fdraft, ftarget, f3)?
+    assert fr3.emitted.len() == 2 && correction_kind(fr3.correction) == 1
+    assert !fr3.budget_exhausted && !fr3.stopped && fr3.cache_len == 3
+    assert cache_ok(prefix, fdraft, fr3, f3)
+
+    // Budget 0 also suppresses an EOS fallback: no EOS is emitted, so eos is false.
+    let zero_eos = VerifyOptions { eos: .Some(9), budget: 0 }
+    let ze = verify_greedy(prefix.len(), fdraft, ftarget, zero_eos)?
+    assert ze.matched == 1 && ze.accepted == 0 && ze.rollback == 3
+    assert ze.emitted.len() == 0 && correction_kind(ze.correction) == 0
+    assert !ze.eos && ze.budget_exhausted && ze.stopped && ze.cache_len == 1
+    assert cache_ok(prefix, fdraft, ze, zero_eos)
+}
+
+test "greedy verification rejects malformed shapes and base length overflow" {
+    let opts = VerifyOptions.default()
+    let draft: [u32; 2] = [1, 2]
+
+    assert verify_error(0, draft, [1u32, 2], opts).contains("target")
+    assert verify_error(0, draft, [1u32, 2, 3, 4], opts).contains("target")
+    let empty: [u32; 0] = []
+    assert verify_error(0, empty, [], opts).contains("target")
+
+    let max = 0xffff_ffff_ffff_ffff
+    // base_len + 3 must fit; the exact boundary is accepted and its cache_len is max.
+    let boundary = verify_greedy(max - 3, draft, [1u32, 2, 3], opts)?
+    assert boundary.emitted.len() == 3 && boundary.cache_len == max
+    assert verify_error(max - 2, draft, [1u32, 2, 3], opts).contains("overflow")
+    assert verify_error(max, empty, [7u32], opts).contains("overflow")
+    let empty_boundary = verify_greedy(max - 1, empty, [7u32], opts)?
+    assert empty_boundary.cache_len == max
+    assert empty_boundary.emitted.len() == 1
+}
+
+test "greedy verification matches an independent reference on seeded adversarial cases" (seed: u64) {
+    let rng = TestRng.seeded(seed)
+    for _case in 0..96 {
+        let base = rng.below(6)
+        let prefix = Vec.with_capacity(base)
+        for i in 0..base {
+            prefix.push((90 + i).to_u32())
+        }
+        let d = rng.below(8)
+        let alphabet = 1 + rng.below(4)
+        let draft = Vec.with_capacity(d)
+        let target = Vec.with_capacity(d + 1)
+        for i in 0..d {
+            let token = rng.below(alphabet).to_u32()
+            draft.push(token)
+            // Bias toward matches, but keep mismatches and coincidences frequent.
+            if rng.below(4) == 0 {
+                target.push(rng.below(alphabet).to_u32())
+            } else {
+                target.push(token)
+            }
+        }
+        target.push(rng.below(alphabet).to_u32())
+
+        let eos: Option<u32> = if rng.below(2) == 0 {
+            .Some(rng.below(alphabet).to_u32())
+        } else {
+            .None
+        }
+        let budget_choice = rng.below(4)
+        let budget: u64 = if budget_choice == 0 {
+            0
+        } else if budget_choice == 1 {
+            rng.below(d + 2)
+        } else if budget_choice == 2 {
+            d + 1
+        } else {
+            rng.below(3)
+        }
+        let opts = VerifyOptions { eos, budget }
+        let got = verify_greedy(prefix.len(), draft, target, opts)?
+        let want = ref_verify(base, draft, target, opts)
+
+        assert got.matched == want.matched
+        assert got.accepted == want.accepted
+        assert got.rollback == want.rollback
+        assert got.emitted.len() == want.emitted.len()
+        for i in 0..got.emitted.len() {
+            assert got.emitted[i] == want.emitted[i]
+        }
+        assert correction_kind(got.correction) == want.kind
+        match want.token {
+            .Some(t) => {
+                assert correction_is(got.correction, t)
+            }
+            .None => {
+                assert correction_is_none(got.correction)
+            }
+        }
+        assert got.cache_len == want.cache_len
+        assert got.eos == want.eos
+        assert got.budget_exhausted == want.budget_exhausted
+        assert got.stopped == want.stopped
+        assert cache_ok(prefix, draft, got, opts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Greedy logits and allocation tests
+// ---------------------------------------------------------------------------
+
+test "greedy token selects the lowest index on ties and validates logits" {
+    assert greedy_token([0.1f32, 2.5, -1.0, 2.5])? == 1
+    assert greedy_token([-4.0f32, -4.0, -4.0])? == 0
+    assert greedy_token([0.0f32])? == 0
+    assert greedy_token([-0.0f32, 0.0f32])? == 0
+    assert greedy_token([-10.0f32, -20.0, -15.0])? == 0
+    assert greedy_token([std.f32.MIN, std.f32.MAX, std.f32.MAX])? == 1
+
+    let empty: [f32; 0] = []
+    assert greedy_token_error(empty).contains("empty")
+    assert greedy_token_error([std.f32.NAN, 1.0]).contains("finite")
+    assert greedy_token_error([1.0f32, std.f32.INFINITY]).contains("finite")
+    assert greedy_token_error([std.f32.NEG_INFINITY, 1.0]).contains("finite")
+    assert greedy_budget([1.5f32, -2.0, 1.5, 0.0])? == 0
+    assert greedy_budget([std.f32.MIN, std.f32.MAX, std.f32.MAX])? == 1
+}
+
+test "greedy logits wrapper reduces rows and shares the verification contract" {
+    // Empty/non-finite rejection and zero-allocation argmax are covered above;
+    // here the flattened rows feed the same verification result.
+    // draft [1, 0], vocab 3, three rows:
+    // row0: tie 1 vs 2 -> greedy 1 (matches draft[0])
+    // row1: token 0 wins -> greedy 0 (matches draft[1])
+    // row2: all tied -> greedy 0 (bonus)
+    let draft: [u32; 2] = [1, 0]
+    let logits: [f32; 9] = [
+        0.0, 2.0, 2.0,
+        5.0, 1.0, 1.0,
+        -1.0, -1.0, -1.0,
+    ]
+    let opts = VerifyOptions { eos: .None, budget: 10 }
+    let r = verify_greedy_logits(4, draft, logits, 3, opts)?
+    assert r.matched == 2 && r.accepted == 2 && r.rollback == 0
+    assert r.emitted.len() == 3
+    assert r.emitted[0] == 1 && r.emitted[1] == 0 && r.emitted[2] == 0
+    assert correction_kind(r.correction) == 2 && correction_token(r.correction) is .Some(0)
+    assert r.cache_len == 7
+    assert cache_ok([1u32, 2, 3, 4], draft, r, opts)
+
+    // Mismatch: row0 tie picks token 1 while draft asks for token 2.
+    let mismatch_draft: [u32; 1] = [2]
+    let mismatch_logits: [f32; 6] = [0.0, 2.0, 2.0, 7.0, 7.0, 7.0]
+    let m = verify_greedy_logits(2, mismatch_draft, mismatch_logits, 3, opts)?
+    assert m.matched == 0 && m.accepted == 0 && m.rollback == 1
+    assert m.emitted.len() == 1 && m.emitted[0] == 1
+    assert correction_kind(m.correction) == 1 && correction_token(m.correction) is .Some(1)
+    assert m.cache_len == 3
+    assert cache_ok([8u32, 9], mismatch_draft, m, opts)
+
+    // Empty draft with a single 2-token vocabulary row.
+    let no_draft: [u32; 0] = []
+    let one_row: [f32; 2] = [-5.0, -5.0]
+    let b = verify_greedy_logits(0, no_draft, one_row, 2, opts)?
+    assert b.matched == 0 && b.accepted == 0 && b.rollback == 0
+    assert b.emitted.len() == 1 && b.emitted[0] == 0
+    assert correction_kind(b.correction) == 2 && b.cache_len == 1
+
+    // Invalid shapes and non-finite rows fail with messages, not traps.
+    assert logits_error(0, no_draft, [1.0f32, 2.0], 0, opts).contains("vocab_size")
+    assert logits_error(0, draft, [0.0f32, 0.0, 0.0], 3, opts).contains("target_logits")
+    assert logits_error(0, draft, [0.0f32, 0.0, 0.0, 0.0, 0.0, std.f32.NAN, 0.0, 0.0, 0.0], 3, opts).contains("finite")
+    assert logits_error(0, draft, [std.f32.INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 3, opts).contains("finite")
+
+    assert verify_logits_budget(4, draft, logits, 3, opts)? == 3 + 7
+    assert verify_budget(4, draft, [1u32, 0, 0], opts)? == 3 + 7 + 0
+}
+
+// ---------------------------------------------------------------------------
+// Realistic end-to-end loop over prompt lookup + greedy verification + cache
+// ---------------------------------------------------------------------------
+
+test "speculative greedy loop matches baseline with bonus, fallback, EOS and budget" {
+    // Prompt length 11 ends with the repeated cycle 1,2,3,4,5,6. Prompt lookup
+    // copies the earlier continuation [6,1,2,3] at step 1 (4 matches + bonus 4),
+    // drafts [5,6,1,2] at step 2 where target surprises at position 18 (2 matches
+    // + fallback 7, rolling back [1,2]), then single-token bonuses, and finally
+    // drafts [2,3,4,5] where target EOS 9 at position 22 becomes a fallback.
+    let prefix: [u32; 11] = [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5]
+    let lookup = LookupOptions { max_draft: 4, max_match: 4, min_match: 2, max_lookback: 64 }
+    let eos: Option<u32> = .Some(9)
+
+    // Budget 12 reaches EOS exactly on the last allowed token.
+    let baseline12 = baseline_tokens(prefix, eos, 12)
+    let run12 = speculative_loop(prefix, lookup, eos, 12)?
+    assert baseline12.len() == 12
+    assert run12.tokens.len() == baseline12.len()
+    for i in 0..baseline12.len() {
+        assert run12.tokens[i] == baseline12[i]
+    }
+    assert run12.tokens[11] == 9
+    assert run12.bonus_steps >= 1
+    assert run12.fallback_steps >= 2
+    assert run12.rolled_back > 0
+    assert run12.eos_stop
+
+    // Budget 7 ends before EOS inside the second verification step.
+    let baseline7 = baseline_tokens(prefix, eos, 7)
+    let run7 = speculative_loop(prefix, lookup, eos, 7)?
+    assert baseline7.len() == 7
+    assert run7.tokens.len() == baseline7.len()
+    for i in 0..baseline7.len() {
+        assert run7.tokens[i] == baseline7[i]
+    }
+    assert run7.fallback_steps == 0
+    assert run7.bonus_steps >= 1
+    assert run7.rolled_back > 0
+    assert !run7.eos_stop
+
+    // Budget 1 and budget 0 edge cases match baseline as well.
+    let baseline1 = baseline_tokens(prefix, eos, 1)
+    let run1 = speculative_loop(prefix, lookup, eos, 1)?
+    assert run1.tokens.len() == 1 && run1.tokens[0] == baseline1[0]
+    let run0 = speculative_loop(prefix, lookup, eos, 0)?
+    assert run0.tokens.len() == 0 && run0.rolled_back == 0
+
+    // Disabling drafting (max_draft 0) turns every step into an empty-draft bonus
+    // and must still reproduce the greedy baseline.
+    let no_lookup = LookupOptions { max_draft: 0, max_match: 4, min_match: 2, max_lookback: 64 }
+    let baseline8 = baseline_tokens(prefix, eos, 8)
+    let run8 = speculative_loop(prefix, no_lookup, eos, 8)?
+    assert run8.tokens.len() == baseline8.len()
+    for i in 0..baseline8.len() {
+        assert run8.tokens[i] == baseline8[i]
+    }
+    assert run8.bonus_steps == 8
+    assert run8.fallback_steps == 0 && run8.rolled_back == 0
+    assert !run8.eos_stop
+}
+
+// ---------------------------------------------------------------------------
+// Stochastic speculative accept/reject tests
+// ---------------------------------------------------------------------------
+
+test "speculative accept/reject follows exact deterministic draw boundaries" {
+    // p = [0.25, 0.75], q = [0.5, 0.5]. For draft token 0 the ratio is 0.5 exactly.
+    let p: [f64; 2] = [0.25, 0.75]
+    let q: [f64; 2] = [0.5, 0.5]
+
+    let a0 = speculate_step(p, q, 0, 0.0, 0.0)?
+    assert a0.accepted && a0.token == 0 && near(a0.residual_mass, 0.25)
+    let a1 = speculate_step(p, q, 0, 0.499999, 0.7)?
+    assert a1.accepted && a1.token == 0
+    let r0 = speculate_step(p, q, 0, 0.5, 0.0)?
+    assert !r0.accepted && r0.token == 1 && near(r0.residual_mass, 0.25)
+    let r1 = speculate_step(p, q, 0, 0.75, 0.4)?
+    assert !r1.accepted && r1.token == 1
+    let r2 = speculate_step(p, q, 0, 0.999999, 0.999999)?
+    assert !r2.accepted && r2.token == 1
+
+    // For draft token 1, p[1] >= q[1], so every valid acceptance draw accepts.
+    let b0 = speculate_step(p, q, 1, 0.0, 0.9)?
+    assert b0.accepted && b0.token == 1 && near(b0.residual_mass, 0.25)
+    let b1 = speculate_step(p, q, 1, 0.999999, 1.0 - 1.0e-12)?
+    assert b1.accepted && b1.token == 1
+
+    // Two-token residual support: p = (1,7,5,3)/16, q = (5,3,7,1)/16.
+    // Draft token 0 ratio is 1/5, residual is [0, 2/3, 0, 1/3] with mass 3/8.
+    let p4: [f64; 4] = [0.0625, 0.4375, 0.3125, 0.1875]
+    let q4: [f64; 4] = [0.3125, 0.1875, 0.4375, 0.0625]
+
+    let early = speculate_step(p4, q4, 0, 0.1999, 0.999)?
+    assert early.accepted && early.token == 0 && near(early.residual_mass, 0.375)
+    let draw0 = speculate_step(p4, q4, 0, 0.5, 0.0)?
+    assert !draw0.accepted && draw0.token == 1 && near(draw0.residual_mass, 0.375)
+    let draw1 = speculate_step(p4, q4, 0, 0.5, 0.5)?
+    assert !draw1.accepted && draw1.token == 1
+    let draw2 = speculate_step(p4, q4, 0, 0.5, 0.666)?
+    assert !draw2.accepted && draw2.token == 1
+    let draw3 = speculate_step(p4, q4, 0, 0.5, 0.667)?
+    assert !draw3.accepted && draw3.token == 3
+    let draw4 = speculate_step(p4, q4, 0, 0.5, 0.999999)?
+    assert !draw4.accepted && draw4.token == 3
+
+    // Draft token 2 has p[2] < q[2] (ratio 5/7); token 1 and token 3 always accept.
+    let c_accept = speculate_step(p4, q4, 2, 0.7, 0.0)?
+    assert c_accept.accepted && c_accept.token == 2
+    let c_reject = speculate_step(p4, q4, 2, 0.8, 0.1)?
+    assert !c_reject.accepted && c_reject.token == 1
+    let c_reject2 = speculate_step(p4, q4, 2, 0.8, 0.9)?
+    assert !c_reject2.accepted && c_reject2.token == 3
+    assert speculate_step(p4, q4, 1, 0.999999, 0.5)?.accepted
+    assert speculate_step(p4, q4, 3, 0.999999, 0.5)?.accepted
+
+    // Repeated calls are deterministic.
+    let repeat = speculate_step(p4, q4, 0, 0.5, 0.667)?
+    assert repeat.token == 3 && repeat.accepted == false && near(repeat.residual_mass, 0.375)
+}
+
+test "residual distribution is normalized and zero outside positive residual support" {
+    let p4: [f64; 4] = [0.0625, 0.4375, 0.3125, 0.1875]
+    let q4: [f64; 4] = [0.3125, 0.1875, 0.4375, 0.0625]
+    let res = residual_distribution(p4, q4)?
+    assert res.len() == 4
+    assert res[0] == 0.0
+    assert near(res[1], 2.0 / 3.0)
+    assert res[2] == 0.0
+    assert near(res[3], 1.0 / 3.0)
+    let mut_sum = 0.0
+    for i in 0..res.len() {
+        assert res[i] >= 0.0
+        mut_sum += res[i]
+    }
+    assert near(mut_sum, 1.0)
+
+    // Unnormalized weights: p=[1,3,2], q=[2,1,1] -> p=[1/6,1/2,1/3], q=[1/2,1/4,1/4].
+    // Positive residual is tokens 1 and 2 with weights 1/4 and 1/12, normalized 3/4 and 1/4.
+    let wi = residual_distribution([1.0f64, 3.0, 2.0], [2.0f64, 1.0, 1.0])?
+    assert wi.len() == 3
+    assert wi[0] == 0.0
+    assert near(wi[1], 0.75) && near(wi[2], 0.25)
+
+    // Independent rescaling of each weight vector leaves the normalized residual unchanged.
+    let scaled = residual_distribution([8.0f64, 24.0, 16.0], [6.0f64, 3.0, 3.0])?
+    assert near(scaled[0], 0.0) && near(scaled[1], 0.75) && near(scaled[2], 0.25)
+
+    // Full-support disjoint weights produce a deterministic residual on token 0.
+    let max = std.f64.MAX
+    let extreme = residual_distribution([max, 0.0], [0.0, max])?
+    assert extreme[0] == 1.0 && extreme[1] == 0.0
+
+    // Tiny finite weights normalize without underflow to zero total.
+    let tiny = std.f64.MIN_POSITIVE
+    let small = residual_distribution([tiny, 0.0], [0.0, tiny])?
+    assert small[0] == 1.0 && small[1] == 0.0
+
+    // Mixed magnitudes: scaling by the maximum avoids overflow while keeping
+    // both positive residual entries (0.5 of max, and 1e300 against 0.5 of max).
+    let mixed = residual_distribution([max, 1.0e300, 0.0], [max / 2.0, 0.0, max / 2.0])?
+    assert mixed[0] > 0.0 && mixed[1] > 0.0 && mixed[2] == 0.0
+    assert near(mixed[0] + mixed[1], 1.0)
+
+    // Equal or proportional distributions have no residual mass to normalize.
+    assert residual_error([1.0f64, 2.0], [1.0f64, 2.0]).contains("residual")
+    assert residual_error([1.0f64, 2.0], [2.0f64, 4.0]).contains("residual")
+    assert residual_error([1.0f64, 0.0], [1.0f64, 0.0]).contains("residual")
+}
+
+test "speculative accept/reject rejects invalid weights, tokens and draws" {
+    let p: [f64; 2] = [0.5, 0.5]
+    let q: [f64; 2] = [0.25, 0.75]
+
+    // Weight validation.
+    let empty: [f64; 0] = []
+    assert spec_error(empty, empty, 0, 0.5, 0.5).contains("empty")
+    assert residual_error(empty, empty).contains("empty")
+    assert spec_error([1.0f64], [1.0f64, 0.0], 0, 0.5, 0.5).contains("same length")
+    assert residual_error([1.0f64], [1.0f64, 0.0]).contains("same length")
+    assert spec_error([-0.1f64, 1.0], [1.0f64, 1.0], 0, 0.5, 0.5).contains("target")
+    assert residual_error([-0.1f64, 1.0], [1.0f64, 1.0]).contains("target")
+    assert spec_error([1.0f64, 1.0], [-0.1f64, 1.0], 0, 0.5, 0.5).contains("draft")
+    assert residual_error([1.0f64, 1.0], [-0.1f64, 1.0]).contains("draft")
+    assert spec_error([std.f64.NAN, 1.0], [1.0f64, 1.0], 0, 0.5, 0.5).contains("finite")
+    assert residual_error([1.0f64, 1.0], [std.f64.INFINITY, 1.0]).contains("finite")
+    assert spec_error([0.0f64, 0.0], [1.0f64, 1.0], 0, 0.5, 0.5).contains("target")
+    assert spec_error([1.0f64, 1.0], [0.0f64, 0.0], 0, 0.5, 0.5).contains("draft")
+    assert residual_error([0.0f64, 0.0], [1.0f64, 1.0]).contains("target")
+    assert residual_error([1.0f64, 1.0], [0.0f64, 0.0]).contains("draft")
+
+    // Token index and zero draft probability.
+    assert spec_error(p, q, 2, 0.5, 0.5).contains("out of range")
+    assert spec_error(p, q, 0xffff_ffff, 0.5, 0.5).contains("out of range")
+    assert spec_error([0.5f64, 0.5], [1.0f64, 0.0], 1, 0.5, 0.5).contains("zero draft probability")
+    let zero_q_ok = speculate_step([0.5f64, 0.5], [1.0f64, 0.0], 0, 0.5, 0.5)?
+    assert !zero_q_ok.accepted && zero_q_ok.token == 1
+
+    // Draws are validated even when the acceptance branch would not use them.
+    assert spec_error(p, q, 0, -0.001, 0.5).contains("draw")
+    assert spec_error(p, q, 0, 1.0, 0.5).contains("draw")
+    assert spec_error(p, q, 0, std.f64.NAN, 0.5).contains("draw")
+    assert spec_error(p, q, 0, std.f64.INFINITY, 0.5).contains("draw")
+    assert spec_error(p, q, 0, std.f64.NEG_INFINITY, 0.5).contains("draw")
+    assert spec_error(p, q, 1, 0.999999, -0.001).contains("draw")
+    assert spec_error(p, q, 1, 0.999999, 1.0).contains("draw")
+    assert spec_error(p, q, 1, 0.999999, std.f64.NAN).contains("draw")
+    assert spec_error(p, q, 1, 0.999999, std.f64.INFINITY).contains("draw")
+    assert spec_error(p, q, 1, 0.999999, std.f64.NEG_INFINITY).contains("draw")
+}
+
+test "speculative accept/reject handles unnormalized weights, extremes and equal distributions" {
+    let p: [f64; 4] = [0.0625, 0.4375, 0.3125, 0.1875]
+    let q: [f64; 4] = [0.3125, 0.1875, 0.4375, 0.0625]
+    let p_scaled: [f64; 4] = [8.0, 56.0, 40.0, 24.0]
+    let q_scaled: [f64; 4] = [65.0, 39.0, 91.0, 13.0]
+
+    for i in 0..5 {
+        let accept_draw = i.to_f64() * 0.17
+        let residual_draw = 0.9 - i.to_f64() * 0.17
+        let a = speculate_step(p, q, 0, accept_draw, residual_draw)?
+        let b = speculate_step(p_scaled, q_scaled, 0, accept_draw, residual_draw)?
+        assert a.token == b.token && a.accepted == b.accepted
+        assert near(a.residual_mass, b.residual_mass)
+    }
+
+    // Equal normalized distributions always accept (when the draft token has q > 0).
+    let eq: [f64; 3] = [0.2, 0.3, 0.5]
+    let eq_scaled: [f64; 3] = [2.0, 3.0, 5.0]
+    for token in 0..3 {
+        for i in 0..20 {
+            let draw = i.to_f64() / 20.0
+            let r = speculate_step(eq, eq_scaled, token.to_u32(), draw, 0.0)?
+            assert r.accepted && r.token == token.to_u32()
+            assert near(r.residual_mass, 0.0)
+        }
+    }
+
+    // Even the acceptance draw 0.999999 accepts when p[x] == q[x].
+    let eq_top = speculate_step([1.0f64, 1.0], [3.0f64, 3.0], 1, 0.999999, 0.5)?
+    assert eq_top.accepted && eq_top.token == 1
+
+    // Extreme finite weights normalize through max scaling.
+    let max = std.f64.MAX
+    let big = speculate_step([max, max], [max, 0.0], 0, 0.75, 0.0)?
+    // p=[0.5,0.5], q=[1,0], token 0 ratio 0.5 -> reject at draw 0.75;
+    // residual is entirely token 1.
+    assert !big.accepted && big.token == 1 && near(big.residual_mass, 0.5)
+    let big_accept = speculate_step([max, max], [max, 0.0], 0, 0.25, 0.0)?
+    assert big_accept.accepted && big_accept.token == 0
+
+    // Tiny weights work too.
+    let tiny = std.f64.MIN_POSITIVE
+    let small = speculate_step([tiny, tiny], [tiny, 0.0], 0, 0.75, 0.0)?
+    assert !small.accepted && small.token == 1 && near(small.residual_mass, 0.5)
+
+    // Zero-probability target token with positive draft probability is always rejected.
+    let zero_target = speculate_step([0.0f64, 1.0], [0.5f64, 0.5], 0, 0.0, 0.0)?
+    assert !zero_target.accepted && zero_target.token == 1
+    assert near(zero_target.residual_mass, 0.5)
+
+    // target and draft identical with draw at the top of the range still accepts.
+    let big_draw = speculate_step([1.0f64, 2.0, 3.0], [2.0f64, 4.0, 6.0], 2, 0.999999, 0.999999)?
+    assert big_draw.accepted && big_draw.token == 2
+    assert big_draw.residual_mass == 0.0
+
+    // Zero allocation for speculate_step and one allocation for residual_distribution.
+    assert speculate_budget(p, q, 0, 0.5, 0.667)? == 3
+    assert speculate_budget(p, q, 1, 0.999999, 1.0 - 1.0e-12)? == 1
+    assert residual_budget(p, q)? == 4
+}
+
+test "speculative output frequency matches the target distribution on a draw grid" {
+    // Exact binary fractions: p = (1,7,5,3)/16, q = (5,3,7,1)/16.
+    let p: [f64; 4] = [0.0625, 0.4375, 0.3125, 0.1875]
+    let q: [f64; 4] = [0.3125, 0.1875, 0.4375, 0.0625]
+    let grid: u64 = 64
+    let total_pairs = (grid * grid).to_f64()
+
+    let weighted: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for token in 0..4 {
+        let counts: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for i in 0..grid {
+            let accept_draw = (i.to_f64() + 0.5) / grid.to_f64()
+            for j in 0..grid {
+                let residual_draw = (j.to_f64() + 0.5) / grid.to_f64()
+                let r = speculate_step(p, q, token.to_u32(), accept_draw, residual_draw)?
+                assert r.token < 4
+                counts[r.token.to_u64()] += 1.0
+            }
+        }
+        for y in 0..4 {
+            // Weight each fixed-draft-token conditional by q[token].
+            weighted[y] += q[token] * counts[y] / total_pairs
+        }
+    }
+
+    // The weighted mixture must reproduce p despite rejection and residual sampling.
+    for y in 0..4 {
+        assert near_tol(weighted[y], p[y], 0.02)
+    }
+}
+
+test "speculative accept/reject matches independent normalization and residual sampling" (seed: u64) {
+    let rng = TestRng.seeded(seed)
+    for _case in 0..64 {
+        let n = 2 + rng.below(5)
+        let target = Vec.with_capacity(n)
+        let draft = Vec.with_capacity(n)
+        let total_target = 0u64
+        let total_draft = 0u64
+        for _i in 0..n {
+            let a = rng.below(9)
+            let b = rng.below(9)
+            target.push(a.to_f64())
+            draft.push(b.to_f64())
+            total_target += a
+            total_draft += b
+        }
+        if total_target == 0 {
+            target[0] = 1.0
+            total_target = 1
+        }
+        if total_draft == 0 {
+            draft[0] = 1.0
+            total_draft = 1
+        }
+
+        let sum_t = total_target.to_f64()
+        let sum_d = total_draft.to_f64()
+
+        // Pick a uniformly chosen draft token, falling forward to a positive-weight one.
+        let search = rng.below(n)
+        let pick: u64 = 0
+        let picked = false
+        for offset in 0..n {
+            let idx = (search + offset) % n
+            if !picked && draft[idx] > 0.0 {
+                pick = idx
+                picked = true
+            }
+        }
+
+        let a_draw = (rng.next_u64() >> 11).to_f64() / 9_007_199_254_740_992.0
+        let r_draw = (rng.next_u64() >> 11).to_f64() / 9_007_199_254_740_992.0
+        assert a_draw >= 0.0 && a_draw < 1.0
+        assert r_draw >= 0.0 && r_draw < 1.0
+
+        let got = speculate_step(target, draft, pick.to_u32(), a_draw, r_draw)?
+        let a_x = target[pick].to_u64()
+        let b_x = draft[pick].to_u64()
+        let p_x = target[pick] / sum_t
+        let q_x = draft[pick] / sum_d
+        // Exact integer cross-multiplication decides p[x] >= q[x] independently.
+        let p_ge_q_exact = a_x * total_draft >= b_x * total_target
+        let expected_accept = if p_ge_q_exact { true } else { a_draw * q_x < p_x }
+        assert got.accepted == expected_accept
+        if got.accepted {
+            assert got.token == pick.to_u32()
+        } else {
+            assert got.token < n.to_u32()
+        }
+
+        // Exact positive support via cross-multiplication, f64 magnitudes for the weights.
+        let mass = 0.0
+        for i in 0..n {
+            let a_i = target[i].to_u64()
+            let b_i = draft[i].to_u64()
+            if a_i * total_draft > b_i * total_target {
+                let p_i = target[i] / sum_t
+                let q_i = draft[i] / sum_d
+                mass += p_i - q_i
+            }
+        }
+        assert near(got.residual_mass, mass)
+        assert got.residual_mass >= 0.0 && got.residual_mass <= 1.0 + 1.0e-12
+
+        if mass > 0.0 {
+            let dist = residual_distribution(target, draft)?
+            assert dist.len() == n
+            let dist_sum = 0.0
+            for i in 0..n {
+                let a_i = target[i].to_u64()
+                let b_i = draft[i].to_u64()
+                let expected = if a_i * total_draft > b_i * total_target {
+                    let p_i = target[i] / sum_t
+                    let q_i = draft[i] / sum_d
+                    (p_i - q_i) / mass
+                } else {
+                    0.0
+                }
+                // Rounding in the two normalizations may move values by a few ulps.
+                assert near_tol(dist[i], expected, 1.0e-14)
+                assert dist[i] >= 0.0
+                dist_sum += dist[i]
+            }
+            assert near(dist_sum, 1.0)
+        }
+
+        if !got.accepted {
+            // Independent inverse CDF over exact-positive residual weights.
+            let threshold = r_draw * mass
+            let chosen: u64 = 0
+            let chosen_found = false
+            let last_positive: u64 = 0
+            let cumulative = 0.0
+            for i in 0..n {
+                let a_i = target[i].to_u64()
+                let b_i = draft[i].to_u64()
+                if a_i * total_draft > b_i * total_target {
+                    let p_i = target[i] / sum_t
+                    let q_i = draft[i] / sum_d
+                    last_positive = i
+                    cumulative += p_i - q_i
+                    if !chosen_found && threshold < cumulative {
+                        chosen = i
+                        chosen_found = true
+                    }
+                }
+            }
+            let want = if chosen_found { chosen } else { last_positive }
+            assert got.token.to_u64() == want
+        }
+
+        // Same inputs produce the same result.
+        let again = speculate_step(target, draft, pick.to_u32(), a_draw, r_draw)?
+        assert again.token == got.token && again.accepted == got.accepted
+        assert again.residual_mass == got.residual_mass
+    }
+}

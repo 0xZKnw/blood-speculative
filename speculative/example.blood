@@ -1,0 +1,88 @@
+namespace speculative.example
+
+/// Release-build smoke entry that touches every public speculative entry.
+pub fn main() -> u8 {
+    let ok = try {
+        let prompt: [u32; 11] = [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5]
+        let default_lookup = speculative.LookupOptions.default()
+        let lookup = speculative.LookupOptions {
+            max_draft: 4
+            max_match: 4
+            min_match: 2
+            max_lookback: 64
+            ..default_lookup
+        }
+        let draft = speculative.prompt_lookup(prompt, lookup)?
+
+        // Full match: the target agrees with [6,1,2,3] and adds bonus 4.
+        let target: [u32; 5] = [6, 1, 2, 3, 4]
+        let default_verify = speculative.VerifyOptions.default()
+        let verify_opts = speculative.VerifyOptions {
+            eos: .Some(9)
+            budget: 16
+            ..default_verify
+        }
+        let verified = speculative.verify_greedy(prompt.len(), draft, target, verify_opts)?
+        let full_match_ok = verified.matched == 4
+            && verified.accepted == 4
+            && verified.rollback == 0
+            && verified.emitted.len() == 5
+            && verified.emitted[4] == 4
+            && verified.cache_len == 16
+            && verified.correction == speculative.Correction.Bonus { token: 4 }
+
+        // Mismatch at position 1: fallback 8 replaces [1,2,3] and rolls back 3 tokens.
+        let mismatch: [u32; 5] = [6, 8, 2, 3, 4]
+        let fallback = speculative.verify_greedy(prompt.len(), draft, mismatch, verify_opts)?
+        let fallback_ok = fallback.matched == 1
+            && fallback.accepted == 1
+            && fallback.rollback == 3
+            && fallback.emitted.len() == 2
+            && fallback.emitted[1] == 8
+            && fallback.cache_len == 13
+
+        // Greedy token helper (tie goes to the lowest index).
+        let best = speculative.greedy_token([0.5f32, 2.0, 2.0])?
+        let greedy_ok = best == 1
+
+        // Logits wrapper: one draft token, two rows of three logits.
+        let one_draft: [u32; 1] = [1]
+        let logits: [f32; 6] = [0.0, 3.0, 1.0, 0.0, 1.0, 2.0]
+        let logit_result = speculative.verify_greedy_logits(2, one_draft, logits, 3, verify_opts)?
+        let logits_ok = logit_result.matched == 1
+            && logit_result.accepted == 1
+            && logit_result.emitted.len() == 2
+            && logit_result.emitted[1] == 2
+            && logit_result.cache_len == 4
+
+        // Speculative accept/reject: p = (1,7,5,3)/16, q = (5,3,7,1)/16.
+        let p: [f64; 4] = [0.0625, 0.4375, 0.3125, 0.1875]
+        let q: [f64; 4] = [0.3125, 0.1875, 0.4375, 0.0625]
+        let residual = speculative.residual_distribution(p, q)?
+        let residual_ok = residual.len() == 4
+            && residual[0] == 0.0
+            && residual[2] == 0.0
+            && residual[1] > 0.66 && residual[1] < 0.67
+            && residual[3] > 0.33 && residual[3] < 0.34
+
+        // Draft token 0 has p/q = 1/5: draw 0.1 accepts, draw 0.5 rejects and
+        // residual draw 0.8 selects token 3.
+        let accepted = speculative.speculate_step(p, q, 0, 0.1, 0.8)?
+        let rejected = speculative.speculate_step(p, q, 0, 0.5, 0.8)?
+        let spec_ok = accepted.accepted
+            && accepted.token == 0
+            && !rejected.accepted
+            && rejected.token == 3
+            && rejected.residual_mass > 0.37 && rejected.residual_mass < 0.38
+
+        full_match_ok
+            && fallback_ok
+            && greedy_ok
+            && logits_ok
+            && residual_ok
+            && spec_ok
+    } catch {
+        speculative.Error { .. } => false
+    }
+    if ok { 0 } else { 1 }
+}

@@ -1,0 +1,18 @@
+# Blood stores and local build output
+.blood/
+target/
+build/
+
+# Native build leftovers
+*.o
+*.obj
+*.exe
+*.dll
+*.dylib
+*.so
+*.a
+*.pdb
+*.lib
+*.exp
+*.dSYM/
+.DS_Store
